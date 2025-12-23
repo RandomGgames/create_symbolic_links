@@ -1,4 +1,5 @@
 import logging
+import os
 import pathlib
 import socket
 import subprocess
@@ -12,16 +13,12 @@ from datetime import datetime
 logger = logging.getLogger(__name__)
 
 """
-Python Script Template
+Create symbolic links
 
-Template includes:
-- Configurable logging via config file
-- Script run time at the end of execution
-- Error handling and cleanup
-- Total folder size log retention
+A Python script that creates symbolic links to files and folders.
 """
 
-__version__ = "1.0.0"  # Major.Minor.Patch
+__version__ = "1.1.0"  # Major.Minor.Patch
 
 
 def read_toml(file_path: typing.Union[str, pathlib.Path]) -> dict:
@@ -35,30 +32,49 @@ def read_toml(file_path: typing.Union[str, pathlib.Path]) -> dict:
     return config
 
 
+def prompt_yes_no(question: str, default: bool = False) -> bool:
+    """
+    Prompt the user with a yes/no question.
+    """
+    suffix = " [Y/n]: " if default else " [y/N]: "
+    while True:
+        choice = input(question + suffix).strip().lower()
+        if not choice:
+            return default
+        if choice in {"y", "yes"}:
+            return True
+        if choice in {"n", "no"}:
+            return False
+        print("Please enter y or n.")
+
+
+def is_same_symlink(link_path: pathlib.Path, expected_target: pathlib.Path) -> bool:
+    """
+    Returns True if link_path is a symlink or NTFS junction that resolves
+    to expected_target.
+    """
+    try:
+        link_path = pathlib.Path(link_path)
+        expected_target = pathlib.Path(expected_target).resolve(strict=True)
+
+        if not link_path.exists():
+            return False
+
+        resolved = link_path.resolve(strict=True)
+
+        return os.path.samefile(resolved, expected_target)
+
+    except (OSError, FileNotFoundError):
+        return False
+
+
 def create_symlink(
     source: pathlib.Path,
     target: pathlib.Path,
     link_type: typing.Optional[str] = None,
-    overwrite: bool = False
 ) -> None:
-    source = pathlib.Path(source)
+    source = pathlib.Path(source).resolve(strict=True)
     target = pathlib.Path(target).absolute()
-
-    if not source.exists():
-        raise FileNotFoundError(f'Source does not exist: "{source}"')
-
-    if target.exists() or target.is_symlink():
-        if overwrite:
-            if target.is_dir() and not target.is_symlink():
-                target.rmdir()
-            else:
-                target.unlink()
-            logger.info(f'Removed existing target: "{target}"')
-        else:
-            logger.info(f'Skipping existing target: "{target}"')
-            return
-
-    target.parent.mkdir(parents=True, exist_ok=True)
 
     if link_type is None:
         link_type = "dir" if source.is_dir() else "file"
@@ -68,30 +84,31 @@ def create_symlink(
             target.symlink_to(source, target_is_directory=(link_type == "dir"))
             logger.info(f'Created symlink: "{target}" -> "{source}"')
             return
+
         except OSError as e:
             if e.winerror != 1314:
                 raise
 
-            # Fallback to junction
-            logger.warning(
-                "Symlink privilege denied; falling back to NTFS junction."
-            )
+            logger.warning("Symlink privilege denied; falling back to NTFS junction.")
+
+            if link_type != "dir":
+                raise RuntimeError("NTFS junctions only support directories")
+
             subprocess.check_call([
                 "cmd", "/c", "mklink", "/J",
                 str(target),
                 str(source)
             ])
+
             logger.info(f'Created junction: "{target}" -> "{source}"')
             return
 
-    # Non-Windows
     target.symlink_to(source)
     logger.info(f'Created symlink: "{target}" -> "{source}"')
 
 
 def main() -> None:
     symlinks = config.get("symlinks", [])
-    overwrite = config.get("overwrite_existing", False)
 
     if not symlinks:
         logger.warning("No symlinks defined in config.")
@@ -99,22 +116,91 @@ def main() -> None:
 
     for entry in symlinks:
         try:
-            source = pathlib.Path(entry["source"])
-            target = pathlib.Path(entry["target"])
-            link_type = entry.get("type", None)
+            source = pathlib.Path(entry["source"]).resolve(strict=True)
+        except FileNotFoundError:
+            logger.error(f'Source does not exist: "{entry["source"]}"')
+            continue
 
-            create_symlink(
-                source=source,
-                target=target,
-                link_type=link_type,
-                overwrite=overwrite
-            )
+        if not source.exists():
+            logger.error(f'Source does not exist: "{source}"')
+            continue
 
-        except Exception:
-            logger.error(
-                f'Failed to create symlink for entry: {entry}',
-                exc_info=True
-            )
+        targets = entry.get("targets")
+        if not isinstance(targets, list):
+            logger.error(f'Entry must define "targets" as a list: {entry}')
+            continue
+
+        link_type = entry.get("type")
+
+        for target_str in targets:
+            try:
+                target = pathlib.Path(target_str).absolute()
+                parent = target.parent
+
+                # Ensure parent directory exists
+                if not parent.exists():
+                    if prompt_yes_no(
+                        f'Parent directory "{parent}" does not exist. Create it?',
+                        default=False
+                    ):
+                        parent.mkdir(parents=True, exist_ok=True)
+                        logger.info(f'Created directory: "{parent}"')
+                    else:
+                        logger.warning(
+                            f'Skipped target "{target}" (missing parent directory)'
+                        )
+                        continue
+
+                # Target already exists
+                if target.exists():
+                    # Correct symlink / junction already in place
+                    if is_same_symlink(target, source):
+                        logger.info(
+                            f'Skipping existing correct link: "{target}" -> "{source}"'
+                        )
+                        continue
+
+                    logger.warning(
+                        f'Existing path conflicts with desired link: "{target}"'
+                    )
+
+                    # Ask whether to overwrite
+                    if not prompt_yes_no(
+                        f'Overwrite existing path "{target}"?',
+                        default=False
+                    ):
+                        logger.info(f'Skipped target: "{target}"')
+                        continue
+
+                    # Remove existing path
+                    if target.is_dir():
+                        try:
+                            if target.is_symlink():
+                                target.unlink()
+                            elif target.is_dir():
+                                target.rmdir()
+                            else:
+                                target.unlink()
+                        except OSError:
+                            logger.error(f'Cannot remove existing path: "{target}"')
+                            continue
+                    else:
+                        target.unlink()
+
+                    logger.info(f'Removed existing path: "{target}"')
+
+                # Create symlink / junction
+                create_symlink(
+                    source=source,
+                    target=target,
+                    link_type=link_type,
+                )
+
+            except Exception:
+                logger.error(
+                    f'Failed processing target "{target_str}" for source "{source}"',
+                    exc_info=True
+                )
 
 
 def format_duration_long(duration_seconds: float) -> str:

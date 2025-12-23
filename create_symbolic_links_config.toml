@@ -1,14 +1,10 @@
 [[symlinks]]
-source = "M:\\randomggames\\MinecraftServers\\ChemMC\\data\\mods"
-target = "mods"
+source = "example_source1"
+targets = ["dest_1/source1", "dest_2/source1"]
 
 [[symlinks]]
-source = "M:\\randomggames\\MinecraftServers\\ChemMC\\data\\config"
-target = "config"
-
-[[symlinks]]
-source = "M:\\randomggames\\MinecraftServers\\ChemMC\\data\\world"
-target = "saves\\world"
+source = "example_source2"
+targets = ["dest_1/source2", "dest_2/source2"]
 
 [logging]
 console_logging_level = "DEBUG"                                                          # DEBUG, INFO, WARNING, ERROR
